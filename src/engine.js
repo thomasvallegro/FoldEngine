@@ -2,7 +2,7 @@
 // Each facet: CP polygon (paper coordinates) + rigid transform (R 3x3, t 3).
 (function (root) {
   const EPS = 1e-7;
-  const DZ = 0.0045; // layer spacing
+  let DZ = 0.0045; // layer spacing (setDZ for print builds)
   const ORIGINS = new Map();
 
   // ---------- small vector helpers ----------
@@ -569,6 +569,6 @@
     return { facets: fin.map(f => f.cp), segs };
   }
 
-  const api = { creasePattern, sharedEdge, DZ, build, interp, worldPoly, W, centroid2, area2, pointInPoly, initState, applyOp, snap, cpWorld, resolvePt };
+  const api = { creasePattern, sharedEdge, setDZ: (v) => { DZ = v; }, getDZ: () => DZ, DZ, build, interp, worldPoly, W, centroid2, area2, pointInPoly, initState, applyOp, snap, cpWorld, resolvePt };
   if (typeof module !== 'undefined') module.exports = api; else root.FoldEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);

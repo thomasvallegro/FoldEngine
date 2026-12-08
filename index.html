@@ -171,7 +171,7 @@ nav.main a.on{background:var(--sumi);color:var(--washi)}
 // Each facet: CP polygon (paper coordinates) + rigid transform (R 3x3, t 3).
 (function (root) {
   const EPS = 1e-7;
-  const DZ = 0.0045; // layer spacing
+  let DZ = 0.0045; // layer spacing (setDZ for print builds)
   const ORIGINS = new Map();
 
   // ---------- small vector helpers ----------
@@ -738,7 +738,7 @@ nav.main a.on{background:var(--sumi);color:var(--washi)}
     return { facets: fin.map(f => f.cp), segs };
   }
 
-  const api = { creasePattern, sharedEdge, DZ, build, interp, worldPoly, W, centroid2, area2, pointInPoly, initState, applyOp, snap, cpWorld, resolvePt };
+  const api = { creasePattern, sharedEdge, setDZ: (v) => { DZ = v; }, getDZ: () => DZ, DZ, build, interp, worldPoly, W, centroid2, area2, pointInPoly, initState, applyOp, snap, cpWorld, resolvePt };
   if (typeof module !== 'undefined') module.exports = api; else root.FoldEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);
 
@@ -1027,6 +1027,140 @@ nav.main a.on{background:var(--sumi);color:var(--washi)}
 
 </script>
 <script>
+// FoldEngine — solid (already folded) 3D-print mesh: every facet becomes a thin slab, all fused together
+(function (root) {
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]], add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+  const mul = (a, k) => [a[0] * k, a[1] * k, a[2] * k], dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const norm = (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+
+  // facets: [{pts:[[x,y,z]...] (convex, world), n:[nx,ny,nz]}] ; opts {size(mm), t(mm)}
+  function slabs(facets, opts) {
+    // scale to requested size (longest bounding-box side)
+    let mn = [1e9, 1e9, 1e9], mx = [-1e9, -1e9, -1e9];
+    facets.forEach(f => f.pts.forEach(p => { for (let i = 0; i < 3; i++) { mn[i] = Math.min(mn[i], p[i]); mx[i] = Math.max(mx[i], p[i]); } }));
+    const ext = Math.max(mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]) || 1, sc = opts.size / ext;
+    const t = opts.t, grow = t * 0.55;
+    const out = [];
+    facets.forEach(f => {
+      let P = f.pts.map(p => mul(sub(p, mn), sc));
+      const n = norm(f.n);
+      // polygon area in its plane; make it CCW around n
+      const c = P.reduce((a, p) => add(a, mul(p, 1 / P.length)), [0, 0, 0]);
+      let ar = 0; for (let i = 0; i < P.length; i++) ar += dot(cross(sub(P[i], c), sub(P[(i + 1) % P.length], c)), n);
+      if (Math.abs(ar) < 1e-4) return;
+      if (ar < 0) P = P.slice().reverse();
+      // grow every edge outward (so neighbours overlap at folds)
+      const L = P.length, lines = [];
+      for (let i = 0; i < L; i++) { const a = P[i], b = P[(i + 1) % L], d = norm(sub(b, a)), o = norm(cross(d, n)); lines.push({ p: add(a, mul(o, grow)), d }); }
+      const G = [];
+      for (let i = 0; i < L; i++) {
+        const A = lines[(i - 1 + L) % L], B = lines[i];
+        // intersect A.p + s A.d with B.p + u B.d in plane
+        const w = sub(B.p, A.p), dd = cross(A.d, B.d), den = dot(dd, n);
+        if (Math.abs(den) < 1e-9) { G.push(B.p); continue; }
+        const s = dot(cross(w, B.d), n) / den; const q = add(A.p, mul(A.d, s));
+        // limit mitre spikes on very sharp corners
+        if (Math.hypot(...sub(q, P[i])) > grow * 4) G.push(add(P[i], mul(norm(sub(q, P[i])), grow * 4))); else G.push(q);
+      }
+      const top = G.map(p => add(p, mul(n, t / 2))), bot = G.map(p => sub(p, mul(n, t / 2)));
+      out.push({ top, bot, n });
+    });
+    return out;
+  }
+  // closed triangle mesh of one slab (shared vertices): verts [top0..topN-1, bot0..botN-1]
+  function slabMesh(s) {
+    const N = s.top.length, verts = s.top.concat(s.bot), tris = [];
+    for (let i = 1; i < N - 1; i++) { tris.push([0, i, i + 1]); tris.push([N, N + i + 1, N + i]); }
+    for (let i = 0; i < N; i++) { const j = (i + 1) % N; tris.push([i, N + i, N + j]); tris.push([i, N + j, j]); }
+    return { verts, tris };
+  }
+  // choose resting orientation: largest supported flat area facing down; returns rotation matrix (3x3 rows)
+  function bestDown(facets) {
+    const cands = [];
+    facets.forEach(f => { const n = norm(f.n); [n, mul(n, -1)].forEach(d => { if (!cands.some(c => dot(c, d) > 0.999)) cands.push(d); }); });
+    [[0, 0, 1], [0, 0, -1], [0, 1, 0], [0, -1, 0], [1, 0, 0], [-1, 0, 0]].forEach(d => { if (!cands.some(c => dot(c, d) > 0.999)) cands.push(d); });
+    let best = null;
+    cands.slice(0, 400).forEach(d => {
+      let mn = 1e9; facets.forEach(f => f.pts.forEach(p => { mn = Math.min(mn, dot(p, d) * -1); }));
+      // area of facets lying on the support plane (dot(p,-d) == mn) with normal parallel to d
+      let area = 0;
+      facets.forEach(f => {
+        const n = norm(f.n); if (Math.abs(dot(n, d)) < 0.995) return;
+        if (!f.pts.every(p => Math.abs(-dot(p, d) - mn) < 0.02)) return;
+        let a = [0, 0, 0]; for (let i = 1; i < f.pts.length - 1; i++) a = add(a, cross(sub(f.pts[i], f.pts[0]), sub(f.pts[i + 1], f.pts[0])));
+        area += Math.hypot(...a) / 2;
+      });
+      if (!best || area > best.area + 1e-6) best = { d, area };
+    });
+    // rotation taking best.d to (0,0,-1)
+    const a = norm(best.d), b = [0, 0, -1], v = cross(a, b), c = dot(a, b);
+    if (Math.hypot(...v) < 1e-9) return c > 0 ? [[1, 0, 0], [0, 1, 0], [0, 0, 1]] : [[1, 0, 0], [0, -1, 0], [0, 0, -1]];
+    const k = 1 / (1 + c), [x, y, z] = v;
+    return [[1 - k * (y * y + z * z), k * x * y - z, k * x * z + y], [k * x * y + z, 1 - k * (x * x + z * z), k * y * z - x], [k * x * z - y, k * y * z + x, 1 - k * (x * x + y * y)]];
+  }
+  const rot = (R, p) => [dot(R[0], p), dot(R[1], p), dot(R[2], p)];
+  function orient(facets) {
+    const R = bestDown(facets);
+    return facets.map(f => ({ pts: f.pts.map(p => rot(R, p)), n: rot(R, f.n) }));
+  }
+  // after building: overhang estimate (downward faces above the bed)
+  function overhang(slabsArr, zmin) {
+    let tot = 0, over = 0;
+    slabsArr.forEach(s => { const n = s.n; [s.top, s.bot].forEach((P, k) => { const nn = k ? mul(n, -1) : n; let a = [0, 0, 0]; for (let i = 1; i < P.length - 1; i++) a = add(a, cross(sub(P[i], P[0]), sub(P[i + 1], P[0]))); const A = Math.hypot(...a) / 2; tot += A;
+      if (nn[2] < -0.6 && P.some(p => p[2] > zmin + 0.6)) over += A; }); });
+    return tot ? over / tot : 0;
+  }
+  function stlBinary(tris) { // tris: [[a,b,c]...] of [x,y,z]
+    const buf = new ArrayBuffer(84 + tris.length * 50), dv = new DataView(buf);
+    const h = 'FoldEngine folded model'; for (let i = 0; i < h.length; i++) dv.setUint8(i, h.charCodeAt(i));
+    dv.setUint32(80, tris.length, true);
+    tris.forEach((T, k) => { const o = 84 + k * 50, n = norm(cross(sub(T[1], T[0]), sub(T[2], T[0])));
+      [n, T[0], T[1], T[2]].forEach((v, j) => v.forEach((x, c) => dv.setFloat32(o + j * 12 + c * 4, x, true))); });
+    return new Uint8Array(buf);
+  }
+  // build: returns {stl, dims, tris, overhang, fused}
+  async function build(facets, opts, manifoldLib) {
+    const F = orient(facets);
+    const S = slabs(F, opts);
+    let zmin = 1e9, mn = [1e9, 1e9, 1e9], mx = [-1e9, -1e9, -1e9];
+    S.forEach(s => s.top.concat(s.bot).forEach(p => { for (let i = 0; i < 3; i++) { mn[i] = Math.min(mn[i], p[i]); mx[i] = Math.max(mx[i], p[i]); } }));
+    const off = [-(mn[0] + mx[0]) / 2, -(mn[1] + mx[1]) / 2, opts.t / 2]; // support facets' plane -> bottom of their slab at z=0
+    S.forEach(s => { s.top = s.top.map(p => add(p, off)); s.bot = s.bot.map(p => add(p, off)); });
+    zmin = 0;
+    let tris = [], fused = false;
+    if (manifoldLib) {
+      try {
+        const { Manifold, Mesh } = manifoldLib;
+        const parts = [];
+        S.forEach(s => {
+          const m = slabMesh(s);
+          const mesh = new Mesh({ numProp: 3, vertProperties: new Float32Array(m.verts.flat()), triVerts: new Uint32Array(m.tris.flat()) });
+          mesh.merge();
+          try { const mf = new Manifold(mesh); if (!mf.isEmpty()) parts.push(mf); } catch (e) { /* skip degenerate */ }
+        });
+        let U = Manifold.union(parts);
+        try { const T2 = U.trimByPlane([0, 0, 1], 0); U.delete(); U = T2; } catch (e) {}
+        const g = U.getMesh();
+        const vp = g.vertProperties, tv = g.triVerts, np = g.numProp;
+        for (let i = 0; i < tv.length; i += 3) { const v = (k) => [vp[tv[i + k] * np], vp[tv[i + k] * np + 1], vp[tv[i + k] * np + 2]]; tris.push([v(0), v(1), v(2)]); }
+        parts.forEach(p => p.delete()); U.delete();
+        fused = true;
+      } catch (e) { tris = []; fused = false; }
+    }
+    if (!fused) S.forEach(s => { const m = slabMesh(s); m.tris.forEach(t => tris.push(t.map(i => m.verts[i]))); });
+    let tot = 0, over = 0;
+    tris.forEach(T => { const c = cross(sub(T[1], T[0]), sub(T[2], T[0])), A = Math.hypot(...c) / 2; if (A < 1e-9) return; tot += A; const nz = c[2] / (2 * A); if (nz < -0.6 && Math.min(T[0][2], T[1][2], T[2][2]) > 0.9) over += A; });
+    const ov = tot ? over / tot : 0;
+    let b0 = [1e9, 1e9, 1e9], b1 = [-1e9, -1e9, -1e9]; tris.forEach(T => T.forEach(p => { for (let i = 0; i < 3; i++) { b0[i] = Math.min(b0[i], p[i]); b1[i] = Math.max(b1[i], p[i]); } }));
+    return { stl: stlBinary(tris), dims: [b1[0] - b0[0], b1[1] - b0[1], b1[2] - Math.max(0, b0[2])], tris: tris.length, overhang: ov, fused };
+  }
+  const api = { build, slabs, orient };
+  if (typeof module !== 'undefined') module.exports = api; else root.FoldSolid = api;
+})(typeof window !== 'undefined' ? window : globalThis);
+
+</script>
+<script>
 (function(){
 'use strict';
 const E = window.FoldEngine;
@@ -1052,7 +1186,7 @@ const I18N = {
   e_title:'Dai un titolo al modello.',e_steps:'Aggiungi almeno un passo.',e_fold:'Questa piega non è valida: ',e_nomove:'nessuno strato si muove da quella parte',e_pick:'il punto cliccato non è sulla carta',e_save:'Salvataggio non riuscito: ',
   e_nowrite:'Non hai i permessi per scrivere nell\'archivio condiviso di questa pagina.',edit:'Modifica',del:'Elimina',confirm_del:'Eliminare questo tutorial? Clicca di nuovo per confermare.',
   op_valley:'Valle',op_mountain:'Monte',op_unfold:'Riapri',op_reverse:'Rovescio',op_outside:'Rovescio esterna',op_turn:'Gira',op_rotate:'Ruota',op_pose:'Modella 3D',op_collapse:'Collassa',op_tuck:'Infila',
-  new_t:'Nuovo modello',st_btn:'Stampa 3D',st_title:'Stampa 3D del foglio piegato',st_sub:'FoldEngine ricava lo schema delle pieghe (crease pattern) dalla sequenza e genera una lastra sottile con le cerniere già incise: le pieghe a valle sono scanalate sopra, quelle a monte sotto.',st_long:'Lato lungo (mm)',st_t:'Spessore pannelli (mm)',st_h:'Spessore cerniera (mm)',st_g:'Larghezza scanalatura (mm)',st_dl:'Scarica .zip (STL + schema SVG)',st_bed:'Attenzione: supera i 220 mm, controlla il piano della tua stampante.',st_mat:'Il PLA si spezza dopo poche piegature: per cerniere che durano usa PETG o TPU, oppure piega una volta sola scaldando la cerniera (phon).',st_leg_v:'valle (scanalatura sopra)',st_leg_m:'monte (scanalatura sotto)',st_ok:'File pronto.',st_off:'Il download non è disponibile in questa vista.',st_err:'Download non riuscito: ',st_close:'Chiudi',pdf_btn:'PDF',vid_btn:'Video',pdf_wait:'Creo il PDF…',pdf_ok:'PDF pronto.',pdf_err:'PDF non riuscito: ',pdf_head:'Istruzioni',pdf_page:'pagina',pdf_legend:'rosso - - -  valle     nero -.-.-  monte',vid_title:'Video dell\'animazione',vid_sub:'FoldEngine genera il video fotogramma per fotogramma, con il titolo di ogni passo. Il risultato è fluido anche su un computer lento.',vid_fmt:'Formato',vid_spd:'Ritmo',vid_slow:'Lento',vid_norm:'Normale',vid_fast:'Veloce',vid_caps:'Didascalie',vid_on:'Sì',vid_off:'No',vid_go:'Genera video',vid_cancel:'Annulla',vid_wait:'Genero il video… ',vid_ok:'Video pronto',vid_err:'Video non riuscito: ',vid_webm:'Questo browser non sa codificare MP4: registro in WebM in tempo reale (non cambiare scheda).',vid_dl:'Scarica',vid_dur:'Durata stimata',st_info:'pannelli',untitled:'Senza titolo',minute:'min',done_t:'Completato',draft_kept:'Bozza ripristinata da questa sessione del browser.'},
+  new_t:'Nuovo modello',st_btn:'Stampa 3D',st_title:'Stampa 3D del foglio piegato',st_sub:'FoldEngine ricava lo schema delle pieghe (crease pattern) dalla sequenza e genera una lastra sottile con le cerniere già incise: le pieghe a valle sono scanalate sopra, quelle a monte sotto.',st_long:'Lato lungo (mm)',st_t:'Spessore pannelli (mm)',st_h:'Spessore cerniera (mm)',st_g:'Larghezza scanalatura (mm)',st_dl:'Scarica .zip (STL + schema SVG)',st_bed:'Attenzione: supera i 220 mm, controlla il piano della tua stampante.',st_mat:'Il PLA si spezza dopo poche piegature: per cerniere che durano usa PETG o TPU, oppure piega una volta sola scaldando la cerniera (phon).',st_leg_v:'valle (scanalatura sopra)',st_leg_m:'monte (scanalatura sotto)',st_ok:'File pronto.',st_off:'Il download non è disponibile in questa vista.',st_err:'Download non riuscito: ',st_close:'Chiudi',so_mode:'Modello piegato (pieno)',sh_mode:'Foglio con cerniere',so_sub:'Stampa il modello già piegato, come una statuina rigida: ogni strato di carta diventa una parete sottile e tutto viene fuso in un pezzo unico. Il PLA non deve piegarsi.',so_step:'Stato da stampare',so_final:'finale',so_size:'Lato più lungo (mm)',so_t:'Spessore pareti (mm)',so_dims:'Ingombro sul piatto',so_sup:'Servono supporti',so_sup2:'della superficie sporge verso il basso',so_nosup:'Si stampa senza supporti.',so_tip:'Orientamento automatico: la faccia piatta più grande è appoggiata sul piatto. Le punte sottili vengono più robuste stampando grande (120 mm o più).',so_dl:'Scarica .zip (STL)',so_wait:'Fondo gli strati in un pezzo unico…',so_fused:'Pezzo unico (unione booleana).',so_unfused:'Strati separati sovrapposti: lo slicer li unisce in stampa.',pdf_btn:'PDF',vid_btn:'Video',pdf_wait:'Creo il PDF…',pdf_ok:'PDF pronto.',pdf_err:'PDF non riuscito: ',pdf_head:'Istruzioni',pdf_page:'pagina',pdf_legend:'rosso - - -  valle     nero -.-.-  monte',vid_title:'Video dell\'animazione',vid_sub:'FoldEngine genera il video fotogramma per fotogramma, con il titolo di ogni passo. Il risultato è fluido anche su un computer lento.',vid_fmt:'Formato',vid_spd:'Ritmo',vid_slow:'Lento',vid_norm:'Normale',vid_fast:'Veloce',vid_caps:'Didascalie',vid_on:'Sì',vid_off:'No',vid_go:'Genera video',vid_cancel:'Annulla',vid_wait:'Genero il video… ',vid_ok:'Video pronto',vid_err:'Video non riuscito: ',vid_webm:'Questo browser non sa codificare MP4: registro in WebM in tempo reale (non cambiare scheda).',vid_dl:'Scarica',vid_dur:'Durata stimata',st_info:'pannelli',untitled:'Senza titolo',minute:'min',done_t:'Completato',draft_kept:'Bozza ripristinata da questa sessione del browser.'},
  en:{nav_cat:'Catalogue',nav_imp:'Create',hero_ja:'一枚の紙から',hero_t:'Origami <em>fold by fold</em>, in three dimensions.',hero_p:'Every step is a 3D animation you can rotate, slow down and replay. Pick a model from the catalogue or create your own, fold by fold, and 3D-print it.',
   sec_cat:'Catalogue',sec_cat_s:'Traditional models, verified sequences',sec_loc:'Your models',sec_loc_s:'Saved in this browser',sec_com:'Made by the community',sec_com_s:'Models built with the editor',
   add_t:'Create your origami',add_s:'Pick the paper, draw the folds on the diagram: FoldEngine generates the 3D animation.',steps:'steps',level:'Level',
@@ -1070,7 +1204,7 @@ const I18N = {
   e_title:'Give the model a title.',e_steps:'Add at least one step.',e_fold:'This fold is not valid: ',e_nomove:'no layer moves on that side',e_pick:'the clicked point is not on the paper',e_save:'Save failed: ',
   e_nowrite:'You do not have permission to write to this page\'s shared storage.',edit:'Edit',del:'Delete',confirm_del:'Delete this tutorial? Click again to confirm.',
   op_valley:'Valley',op_mountain:'Mountain',op_unfold:'Unfold',op_reverse:'Reverse',op_outside:'Outside reverse',op_turn:'Turn over',op_rotate:'Rotate',op_pose:'Shape 3D',op_collapse:'Collapse',op_tuck:'Tuck',
-  new_t:'New model',st_btn:'3D print',st_title:'3D print of the creased sheet',st_sub:'FoldEngine derives the crease pattern from the sequence and generates a thin plate with the hinges already scored: valley folds are grooved on top, mountain folds underneath.',st_long:'Long side (mm)',st_t:'Panel thickness (mm)',st_h:'Hinge thickness (mm)',st_g:'Groove width (mm)',st_dl:'Download .zip (STL + SVG pattern)',st_bed:'Warning: over 220 mm, check your printer bed.',st_mat:'PLA snaps after a few bends: for lasting hinges use PETG or TPU, or fold once while warming the hinge (hair dryer).',st_leg_v:'valley (groove on top)',st_leg_m:'mountain (groove underneath)',st_ok:'File ready.',st_off:'Downloads are not available in this view.',st_err:'Download failed: ',st_close:'Close',pdf_btn:'PDF',vid_btn:'Video',pdf_wait:'Building the PDF…',pdf_ok:'PDF ready.',pdf_err:'PDF failed: ',pdf_head:'Instructions',pdf_page:'page',pdf_legend:'red - - -  valley     black -.-.-  mountain',vid_title:'Animation video',vid_sub:'FoldEngine renders the video frame by frame, with each step\'s title. The result is smooth even on a slow computer.',vid_fmt:'Format',vid_spd:'Pace',vid_slow:'Slow',vid_norm:'Normal',vid_fast:'Fast',vid_caps:'Captions',vid_on:'On',vid_off:'Off',vid_go:'Render video',vid_cancel:'Cancel',vid_wait:'Rendering the video… ',vid_ok:'Video ready',vid_err:'Video failed: ',vid_webm:'This browser cannot encode MP4: recording WebM in real time (stay on this tab).',vid_dl:'Download',vid_dur:'Estimated length',st_info:'panels',untitled:'Untitled',minute:'min',done_t:'Complete',draft_kept:'Draft restored from this browser session.'}
+  new_t:'New model',st_btn:'3D print',st_title:'3D print of the creased sheet',st_sub:'FoldEngine derives the crease pattern from the sequence and generates a thin plate with the hinges already scored: valley folds are grooved on top, mountain folds underneath.',st_long:'Long side (mm)',st_t:'Panel thickness (mm)',st_h:'Hinge thickness (mm)',st_g:'Groove width (mm)',st_dl:'Download .zip (STL + SVG pattern)',st_bed:'Warning: over 220 mm, check your printer bed.',st_mat:'PLA snaps after a few bends: for lasting hinges use PETG or TPU, or fold once while warming the hinge (hair dryer).',st_leg_v:'valley (groove on top)',st_leg_m:'mountain (groove underneath)',st_ok:'File ready.',st_off:'Downloads are not available in this view.',st_err:'Download failed: ',st_close:'Close',so_mode:'Folded model (solid)',sh_mode:'Sheet with hinges',so_sub:'Print the model already folded, like a rigid figurine: every paper layer becomes a thin wall and everything is fused into one part. The PLA never has to bend.',so_step:'State to print',so_final:'final',so_size:'Longest side (mm)',so_t:'Wall thickness (mm)',so_dims:'Footprint on the bed',so_sup:'Supports needed',so_sup2:'of the surface faces down',so_nosup:'Prints without supports.',so_tip:'Automatic orientation: the largest flat face rests on the bed. Thin tips come out sturdier when printed large (120 mm or more).',so_dl:'Download .zip (STL)',so_wait:'Fusing the layers into one part…',so_fused:'Single part (boolean union).',so_unfused:'Separate overlapping layers: the slicer merges them when printing.',pdf_btn:'PDF',vid_btn:'Video',pdf_wait:'Building the PDF…',pdf_ok:'PDF ready.',pdf_err:'PDF failed: ',pdf_head:'Instructions',pdf_page:'page',pdf_legend:'red - - -  valley     black -.-.-  mountain',vid_title:'Animation video',vid_sub:'FoldEngine renders the video frame by frame, with each step\'s title. The result is smooth even on a slow computer.',vid_fmt:'Format',vid_spd:'Pace',vid_slow:'Slow',vid_norm:'Normal',vid_fast:'Fast',vid_caps:'Captions',vid_on:'On',vid_off:'Off',vid_go:'Render video',vid_cancel:'Cancel',vid_wait:'Rendering the video… ',vid_ok:'Video ready',vid_err:'Video failed: ',vid_webm:'This browser cannot encode MP4: recording WebM in real time (stay on this tab).',vid_dl:'Download',vid_dur:'Estimated length',st_info:'panels',untitled:'Untitled',minute:'min',done_t:'Complete',draft_kept:'Draft restored from this browser session.'}
 };
 const OPJA = {cut:'切る',valley:'谷折り',mountain:'山折り',unfold:'開く',reverse:'中割り折り',outside:'かぶせ折り',turn:'裏返す',rotate:'回す',pose:'立体',collapse:'たたむ',tuck:'差し込む'};
 let LANG = 'it';
@@ -1742,7 +1876,7 @@ function renderEditor() {
   $('bClear').addEventListener('click', () => { resetPick(); D.msg = null; drawBoard(); relabel(); });
   const draftModel = () => { const nm = D.d.title || t('untitled'); const st = D.d.steps.map(x => ({ t: { it: x.title, en: x.title }, d: { it: x.desc, en: x.desc }, ops: x.ops }));
     if (D.pending.length) st.push({ t: { it: t('pend'), en: t('pend') }, d: { it: '', en: '' }, ops: D.pending });
-    return { id: 'draft', ja: '', paperKey: D.d.paper, red: D.d.red, level: D.d.level, name: { it: nm, en: nm }, desc: { it: '', en: '' }, steps: st }; };
+    return { id: 'draft', ja: '', paperKey: D.d.paper, paper: { hw: PAPERS[D.d.paper].hw, hh: PAPERS[D.d.paper].hh }, red: D.d.red, level: D.d.level, name: { it: nm, en: nm }, desc: { it: '', en: '' }, steps: st }; };
   $('bPrintEd').addEventListener('click', () => openPrint(draftModel(), RES));
   $('bPdfEd').addEventListener('click', () => { if (RES.steps.length) makePdf(draftModel(), RES); });
   $('bVidEd').addEventListener('click', () => { if (RES.steps.length) openVideo(draftModel(), RES); });
@@ -1895,6 +2029,24 @@ function creaseSVG(cp, paper, long, forPreview) {
   return s + '</svg>';
 }
 let DOWN = null;
+// ---- solid (already folded) model helpers
+let MANIFOLD = null;
+async function loadManifold() {
+  if (MANIFOLD !== null) return MANIFOLD;
+  try {
+    const base = new URL('vendor/', location.href).href;
+    const mod = await Promise.race([import(base + 'manifold.js'), new Promise((_, r) => setTimeout(() => r(new Error('timeout')), 15000))]);
+    const w = await mod.default({ locateFile: (f) => base + f });
+    w.setup(); MANIFOLD = w;
+  } catch (e) { MANIFOLD = false; }
+  return MANIFOLD;
+}
+const thinCache = new Map();
+function thinBuild(m) { // same sequence with paper-thin layer spacing, for printing
+  const key = m.id + ':' + (m._v || 0) + ':' + (m.steps || []).length;
+  if (!thinCache.has(key) || m.id === 'draft') { const old = E.getDZ(); E.setDZ(0.00015); try { thinCache.set(key, E.build(m)); } finally { E.setDZ(old); } }
+  return thinCache.get(key);
+}
 async function openPrint(m, res) {
   const pk = m.paperKey && PAPERS[m.paperKey] ? m.paperKey : 'sq', paper = PAPERS[pk];
   let cp; try { cp = E.creasePattern(res); } catch (e) { cp = { facets: res.frames[res.frames.length - 1].map(f => f.cp), segs: [] }; }
@@ -1903,9 +2055,23 @@ async function openPrint(m, res) {
   const nv = cp.segs.filter(s => s.type !== 'M').length, nm = cp.segs.filter(s => s.type === 'M').length;
   const bx0 = cpBox(cp), realLong = Math.round(paper.mm * Math.max(bx0.w, bx0.h) / (2 * Math.max(paper.hw, paper.hh)));
   const prm = { long: Math.min(realLong, 200), t: 0.35, h: 0.3, g: 1.0 };
-  ov.innerHTML = `<div class="panel" role="dialog" aria-modal="true" style="max-width:860px;width:100%;max-height:92vh;overflow:auto;background:var(--paper)">
+  const sol = { step: res.steps.length - 1, size: 120, t: 1.2 };
+  let mode = 'solid';
+  const stepOpts = res.steps.map((x, i) => `<option value="${i}">${i + 1}. ${esc(L((m.steps || [])[i] && m.steps[i].t) || t('step') + ' ' + (i + 1))}${i === res.steps.length - 1 ? ' · ' + t('so_final') : ''}</option>`).join('');
+  ov.innerHTML = `<div class="panel" role="dialog" aria-modal="true" style="max-width:880px;width:100%;max-height:92vh;overflow:auto;background:var(--paper)">
     <h3><span>${t('st_title')} · ${esc(L(m.name))}</span><button class="xbtn" id="pX" aria-label="${t('st_close')}">✕</button></h3>
-    <div class="in" style="display:grid;grid-template-columns:minmax(0,1fr) 280px;gap:18px">
+    <div class="in"><div class="seg" id="pMode" style="margin-bottom:14px"></div>
+    <div id="paneSolid" style="display:grid;grid-template-columns:minmax(0,1fr) 290px;gap:18px">
+      <div><div id="soPrev" style="background:#fff;border:1px solid var(--line);border-radius:5px;padding:10px;aspect-ratio:1/1;display:grid;place-items:center"></div>
+        <p id="soInfo" style="font-size:12.5px;color:var(--sumi2);margin:8px 0 0"></p></div>
+      <div><p style="margin-top:0;font-size:13.5px;color:var(--sumi2)">${t('so_sub')}</p>
+        <div class="field"><label>${t('so_step')}</label><select id="soStep">${stepOpts}</select></div>
+        <div class="row2"><div class="field"><label>${t('so_size')}</label><input type="number" id="soSize" min="40" max="300" step="5" value="${sol.size}"></div>
+          <div class="field"><label>${t('so_t')}</label><input type="number" id="soT" min="0.6" max="3" step="0.1" value="${sol.t}"></div></div>
+        <div id="soWarn"></div>
+        <button class="btn red" id="soDl" style="width:100%">${t('so_dl')}</button><div id="soMsg"></div></div>
+    </div>
+    <div id="paneSheet" style="display:none;grid-template-columns:minmax(0,1fr) 280px;gap:18px">
       <div><div style="background:#fff;border:1px solid var(--line);border-radius:5px;padding:10px">${creaseSVG(cp, paper, 300, true)}</div>
         <p style="font-size:12.5px;color:var(--sumi2);margin:8px 0 0"><span style="color:#c8102e">━ ━</span> ${t('st_leg_v')} (${nv}) &nbsp; <span style="color:#1f4e8c">━ · ━</span> ${t('st_leg_m')} (${nm}) · ${cp.facets.length} ${t('st_info')}</p></div>
       <div><p style="margin-top:0;font-size:13.5px;color:var(--sumi2)">${t('st_sub')}</p>
@@ -1915,30 +2081,65 @@ async function openPrint(m, res) {
         <div class="field"><label>${t('st_g')}</label><input type="number" id="pG" min="0.2" max="4" step="0.1" value="${prm.g}"></div>
         <div id="pWarn"></div><div class="hint" style="font-size:12.5px">${t('st_mat')}</div>
         <button class="btn red" id="pDl" style="width:100%">${t('st_dl')}</button><div id="pMsg"></div></div>
-    </div></div>`;
+    </div></div></div>`;
   document.body.appendChild(ov);
+  const $p = (id) => ov.querySelector('#' + id);
   const close = () => ov.remove();
   ov.addEventListener('click', (e) => { if (e.target === ov) close(); });
-  ov.querySelector('#pX').onclick = close;
-  const read = () => { prm.long = Math.max(40, Math.min(400, +ov.querySelector('#pL').value || 150)); prm.t = Math.max(0.1, +ov.querySelector('#pT').value || 0.35); prm.h = Math.max(0.1, +ov.querySelector('#pH').value || 0.3); prm.g = Math.max(0.2, +ov.querySelector('#pG').value || 1);
-    ov.querySelector('#pWarn').innerHTML = prm.long > 220 ? `<div class="err">${t('st_bed')}</div>` : ''; };
-  ov.querySelectorAll('input').forEach(i => i.addEventListener('input', read)); read();
-  if (!DOWN) { try { DOWN = window.claude && window.claude.use ? await window.claude.use('downloads') : null; } catch (e) { DOWN = null; } }
-  const dl = ov.querySelector('#pDl');
-  const standalone = !(window.claude && window.claude.use);
-  if (!DOWN && !standalone) { dl.disabled = true; ov.querySelector('#pMsg').innerHTML = `<div class="err">${t('st_off')}</div>`; }
-  dl.onclick = async () => {
+  $p('pX').onclick = close;
+  const drawMode = () => {
+    $p('pMode').innerHTML = [['solid', t('so_mode')], ['sheet', t('sh_mode')]].map(([k, l]) => `<button data-k="${k}" class="${mode === k ? 'on' : ''}">${l}</button>`).join('');
+    $p('pMode').querySelectorAll('button').forEach(b => b.onclick = () => { mode = b.dataset.k; drawMode(); });
+    $p('paneSolid').style.display = mode === 'solid' ? 'grid' : 'none'; $p('paneSheet').style.display = mode === 'sheet' ? 'grid' : 'none';
+  };
+  drawMode();
+  // ---- solid pane
+  $p('soStep').value = sol.step;
+  let thin = null;
+  try { thin = thinBuild(m); } catch (e) { thin = res; }
+  const facetsOf = (i) => thin.frames[thin.steps[i].to].map(f => ({ pts: f.cp.map(p => E.W(f, p)), n: [f.R[2], f.R[5], f.R[8]] }));
+  let solTimer = 0, lastSol = null;
+  const solUpdate = () => {
+    sol.step = +$p('soStep').value; sol.size = Math.max(40, Math.min(300, +$p('soSize').value || 120)); sol.t = Math.max(0.6, Math.min(3, +$p('soT').value || 1.2));
+    $p('soPrev').innerHTML = `<div style="width:86%;height:86%">${svgOf(res.frames[res.steps[sol.step].to], m.red || 'back').replace('<svg ', '<svg style="width:100%;height:100%" ')}</div>`;
+    clearTimeout(solTimer); $p('soInfo').textContent = '…';
+    solTimer = setTimeout(async () => {
+      try {
+        const lib = await loadManifold(); const out = await FoldSolid.build(facetsOf(sol.step), { size: sol.size, t: sol.t }, lib || null); lastSol = null;
+        const d = out.dims.map(x => x.toFixed(0)).join(' × ');
+        $p('soInfo').textContent = `${t('so_dims')}: ${d} mm`;
+        $p('soWarn').innerHTML = (out.overhang > 0.04 ? `<div class="err">${t('so_sup')} (~${Math.round(out.overhang * 100)}% ${t('so_sup2')})</div>` : `<div class="ok">${t('so_nosup')}</div>`)
+          + (Math.max(...out.dims) > 220 ? `<div class="err">${t('st_bed')}</div>` : '') + `<div class="hint" style="font-size:12.5px">${t('so_tip')}</div>`;
+      } catch (e) { $p('soInfo').textContent = ''; }
+    }, 120);
+  };
+  ['soStep', 'soSize', 'soT'].forEach(id => $p(id).addEventListener('input', solUpdate)); solUpdate();
+  $p('soDl').onclick = async () => {
+    $p('soDl').disabled = true; $p('soMsg').innerHTML = `<div class="hint" style="font-size:12.5px">${t('so_wait')}</div>`;
+    try {
+      const lib = await loadManifold();
+      const out = await FoldSolid.build(facetsOf(sol.step), { size: sol.size, t: sol.t }, lib || null);
+      const base = fileBase(m), enc = new TextEncoder();
+      const readme = `FoldEngine – ${L(m.name)} (${t('so_mode')})\n\n${t('so_step')}: ${sol.step + 1}\n${t('so_dims')}: ${out.dims.map(x => x.toFixed(1)).join(' x ')} mm\n${t('so_t')}: ${sol.t} mm\n${out.fused ? t('so_fused') : t('so_unfused')}\n${out.overhang > 0.04 ? t('so_sup') : t('so_nosup')}\n\n${t('so_tip')}\n`;
+      const zip = makeZip([{ name: base + '-piegato.stl', data: out.stl }, { name: 'leggimi.txt', data: enc.encode(readme) }]);
+      await saveFile(base + '-piegato-foldengine.zip', zip);
+      $p('soMsg').innerHTML = `<div class="ok">${t('st_ok')} ${out.fused ? '' : '· ' + t('so_unfused')}</div>`;
+    } catch (e) { if (!e || e.code !== 'declined') $p('soMsg').innerHTML = `<div class="err">${esc(t('st_err') + ((e && (e.message || e.code)) || ''))}</div>`; else $p('soMsg').innerHTML = ''; }
+    $p('soDl').disabled = false;
+  };
+  // ---- sheet pane (crease plate with hinges)
+  const read = () => { prm.long = Math.max(40, Math.min(400, +$p('pL').value || 150)); prm.t = Math.max(0.1, +$p('pT').value || 0.35); prm.h = Math.max(0.1, +$p('pH').value || 0.3); prm.g = Math.max(0.2, +$p('pG').value || 1);
+    $p('pWarn').innerHTML = prm.long > 220 ? `<div class="err">${t('st_bed')}</div>` : ''; };
+  ['pL', 'pT', 'pH', 'pG'].forEach(id => $p(id).addEventListener('input', read)); read();
+  $p('pDl').onclick = async () => {
     read();
-    const stl = buildSTL(cp, paper, prm);
-    const base = String(L(m.name) || 'origami').normalize('NFD').replace(/[^\w]+/g, '-').replace(/^-|-$/g, '').toLowerCase() || 'origami';
-    const enc = new TextEncoder();
+    const stl = buildSTL(cp, paper, prm), base = fileBase(m), enc = new TextEncoder();
     const readme = `FoldEngine – ${L(m.name)}\n\n${t('st_long')}: ${prm.long}\n${t('st_t')}: ${prm.t} (x2) + ${t('st_h')}: ${prm.h} = ${(2 * prm.t + prm.h).toFixed(2)} mm\n${t('st_g')}: ${prm.g}\n\n${t('st_leg_v')}: ${nv}\n${t('st_leg_m')}: ${nm}\n\n${t('st_mat')}\n`;
     const zip = makeZip([{ name: base + '.stl', data: stl.bytes }, { name: base + '-crease-pattern.svg', data: enc.encode(creaseSVG(cp, paper, prm.long, false)) }, { name: 'leggimi.txt', data: enc.encode(readme) }]);
-    if (!DOWN) { const a = document.createElement('a'); a.href = URL.createObjectURL(zip); a.download = base + '-foldengine.zip'; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); ov.querySelector('#pMsg').innerHTML = `<div class="ok">${t('st_ok')}</div>`; return; }
-    try { await DOWN.save({ filename: base + '-foldengine.zip', data: zip }); ov.querySelector('#pMsg').innerHTML = `<div class="ok">${t('st_ok')}</div>`; }
-    catch (e) { if (e && e.code === 'declined') return; ov.querySelector('#pMsg').innerHTML = `<div class="err">${esc(t('st_err') + ((e && (e.message || e.code)) || ''))}</div>`; }
+    try { await saveFile(base + '-foldengine.zip', zip); $p('pMsg').innerHTML = `<div class="ok">${t('st_ok')}</div>`; }
+    catch (e) { if (e && e.code === 'declined') return; $p('pMsg').innerHTML = `<div class="err">${esc(t('st_err') + ((e && (e.message || e.code)) || ''))}</div>`; }
   };
-  window.__fe.lastPrint = { cp, paper, prm, buildSTL, makeZip, creaseSVG };
+  window.__fe.lastPrint = { cp, paper, prm, buildSTL, makeZip, creaseSVG, facetsOf, sol, loadManifold };
 }
 
 // ------------------------------------------------------------ shared helpers: libraries, saving files, toasts
