@@ -7,7 +7,9 @@ Tutorial di origami con animazioni 3D interattive, passo dopo passo (stile istru
 ## Cosa fa
 - **Catalogo**: Busta a tasca, Segnalibro ad angolo, Scatola Masu, Gru (Orizuru), Rana tradizionale, Giglio.
 - **Player 3D**: ogni passo è un'animazione (three.js) che si può ruotare, rallentare, scorrere e ripetere; la linea di piega compare prima del movimento. Fogli con texture di carta washi (colore + rilievo).
-- **Crea il tuo origami**: scegli il formato (Quadrato, A4, A5, Lettera US), disegna le pieghe sul diagramma (valle, monte, piega e riapri, rovescio interna, taglio); l'animazione viene generata dal motore.
+- **Crea il tuo origami**: scegli il formato (Quadrato, A4, A5, Lettera US) e costruisci le pieghe sul diagramma con tre metodi — *punto su punto*, *bordo su bordo* o *linea* — con aggancio a vertici, punti medi e griglia (4, 8, 16); tipi valle, monte, piega e riapri, rovescio interna, taglio. L'animazione viene generata dal motore.
+- **PDF delle istruzioni**: A4, 6 passi per pagina con diagramma 2D (linee valle/monte) e risultato.
+- **Video**: MP4 (WebCodecs + mp4-muxer) 16:9, 1:1 o 9:16 con didascalie; WebM in tempo reale dove l'MP4 non è disponibile.
 - **Stampa 3D**: dalla sequenza viene ricavato il crease pattern e generata una lastra STL con cerniere incise (valle sopra, monte sotto), più lo schema SVG in scala reale.
 
 Su GitHub Pages i modelli creati vengono salvati nel `localStorage` del browser (nella versione artefatto Claude sono condivisi in un database).
