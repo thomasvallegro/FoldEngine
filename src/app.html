@@ -747,7 +747,7 @@ function renderEditor() {
   let pvRAF = 0;
   function animatePreview(s) {
     cancelAnimationFrame(pvRAF); const n = s.to - s.from; if (!n) { prevViewer.setState(s.to, 1); return; } let p = 0, last = performance.now();
-    const loop = (now) => { p += Math.min(0.05, (now - last) / 1000) / 1.3; last = now; const ph = Math.min(n - 1, Math.floor(p)), fr = Math.min(1, p - ph); const u = Math.max(0, (fr - 0.2) / 0.8); prevViewer.setState(s.from + 1 + ph, p >= n ? 1 : u * u * (3 - 2 * u)); if (p < n) pvRAF = requestAnimationFrame(loop); };
+    const loop = (now) => { if (!prevViewer) return; p += Math.min(0.05, (now - last) / 1000) / 1.3; last = now; const ph = Math.min(n - 1, Math.floor(p)), fr = Math.min(1, p - ph); const u = Math.max(0, (fr - 0.2) / 0.8); prevViewer.setState(s.from + 1 + ph, p >= n ? 1 : u * u * (3 - 2 * u)); if (p < n) pvRAF = requestAnimationFrame(loop); };
     pvRAF = requestAnimationFrame(loop);
   }
   let view = null;
